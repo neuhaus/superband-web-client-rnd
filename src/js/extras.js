@@ -26,13 +26,16 @@ export function bindExtras(ctx) {
 
   let stream = null;
   let running = false;
+  let starting = false;
+  let previewSession = null;
+  let streamToken = null;
   let frames = 0;
   let startedAt = 0;
   let lastStatsAt = 0;
   let latestDims = { width: PREVIEW.DEFAULT_WIDTH, height: PREVIEW.DEFAULT_HEIGHT };
 
   const testPattern = () => $('#liveTestPattern')?.checked ?? false;
-  const autoStart = () => $('#liveAutoStart')?.checked ?? true;
+  const autoStart = () => $('#liveAutoStart')?.checked ?? false;
   const fpsTarget = () => clamp(Number($('#liveFps')?.value) || PREVIEW.DEFAULT_FPS, 1, 30);
   const quality = () => clamp(Number($('#liveQuality')?.value) || PREVIEW.DEFAULT_QUALITY, 0.1, 0.95);
   const chunkSize = () => clamp(Number($('#liveChunk')?.value) || PREVIEW.DEFAULT_CHUNK, 20, 512);
@@ -83,11 +86,11 @@ export function bindExtras(ctx) {
   }
 
   function updateLiveButtons() {
-    const on = client.connected;
+    const on = client.connected && client.getSnapshot().protocolMode === 'fitpro';
     const active = running || client.previewActive;
-    if ($('#btnLiveStart')) $('#btnLiveStart').disabled = !on || active;
+    if ($('#btnLiveStart')) $('#btnLiveStart').disabled = !on || running || starting;
     if ($('#btnLiveStop')) $('#btnLiveStop').disabled = !active;
-    if ($('#btnLiveCamera')) $('#btnLiveCamera').disabled = running;
+    if ($('#btnLiveCamera')) $('#btnLiveCamera').disabled = !on || running || starting;
   }
 
   async function ensureCamera() {
@@ -172,8 +175,8 @@ export function bindExtras(ctx) {
     el.textContent = `frames=${frames} avg=${fps}fps target=${fpsTarget()}fps`;
   }
 
-  async function loop() {
-    if (!running) return;
+  async function loop(token, session) {
+    if (streamToken !== token) return;
     const started = performance.now();
     try {
       const w = latestDims.width;
@@ -181,13 +184,13 @@ export function bindExtras(ctx) {
       const drew = testPattern() ? drawTestPattern(w, h, frames + 1) : drawCover(w, h);
       if (drew) {
         const jpeg = await canvasToJpeg(w, h);
-        if (running) {
-          await client.previewSendFrame(jpeg, { chunkSize: chunkSize() });
+        if (streamToken === token) {
+          await session.previewSendFrame(jpeg, { chunkSize: chunkSize() });
           frames++;
         }
       }
     } catch (e) {
-      if (running) {
+      if (streamToken === token) {
         log({ msg: `Live frame failed: ${e.message}`, level: 'err' });
         await stopPreview({ respond: false, quiet: true });
         toast(e.message, 'err');
@@ -197,13 +200,13 @@ export function bindExtras(ctx) {
       lastStatsAt = performance.now();
       renderStats();
     }
-    if (!running) return;
+    if (streamToken !== token) return;
     const dt = performance.now() - started;
     const wait = Math.max(0, 1000 / fpsTarget() - dt);
-    setTimeout(loop, wait);
+    setTimeout(() => loop(token, session), wait);
   }
 
-  function beginStreaming(dims) {
+  function beginStreaming(dims, session) {
     latestDims = {
       width: clamp(Number(dims?.width) || PREVIEW.DEFAULT_WIDTH, 16, 1024),
       height: clamp(Number(dims?.height) || PREVIEW.DEFAULT_HEIGHT, 16, 1024),
@@ -214,49 +217,66 @@ export function bindExtras(ctx) {
     startedAt = performance.now();
     lastStatsAt = 0;
     running = true;
+    previewSession = session;
+    streamToken = Symbol('preview');
     updateLiveButtons();
     setLiveMeta(
       `Streaming ${latestDims.width}×${latestDims.height} ${testPattern() ? '(test pattern)' : '(camera)'}`,
       'ok',
     );
     renderStats();
-    loop();
+    loop(streamToken, session);
   }
 
   async function startPreview() {
-    if (running) return;
-    if (!client.connected) {
+    if (running || starting) return;
+    const session = client.active;
+    if (!session?.connected || session.protocolMode !== 'fitpro') {
       toast('Connect a badge first', 'err');
       return;
     }
+    starting = true;
+    updateLiveButtons();
     try {
       let dims;
-      const snap = client.getSnapshot?.() || {};
-      if (client.previewActive && snap.previewWidth) {
+      if (!testPattern()) await ensureCamera();
+      if (client.active !== session) throw new Error('The active badge changed. Start the viewfinder again.');
+      const snap = session.getSnapshot();
+      if (session.previewActive && snap.previewWidth) {
         // Badge already started the viewfinder — do not send START again.
         dims = { width: snap.previewWidth, height: snap.previewHeight };
       } else {
-        if (!testPattern()) await ensureCamera();
-        dims = await client.previewStart({ timeoutMs: 6000 });
+        dims = await session.previewStart({ timeoutMs: 6000 });
       }
-      if (!testPattern() && !stream) await ensureCamera().catch(() => {});
-      beginStreaming(dims);
+      if (client.active !== session) {
+        await session.previewStop();
+        throw new Error('The active badge changed. Start the viewfinder again.');
+      }
+      beginStreaming(dims, session);
     } catch (e) {
+      stopCamera();
       setLiveMeta(e.message, 'err');
       toast(e.message, 'err');
       log({ msg: `Live preview: ${e.message}`, level: 'err' });
+    } finally {
+      starting = false;
+      updateLiveButtons();
     }
   }
 
   async function stopPreview({ respond = false, quiet = false } = {}) {
-    const wasActive = running || client.previewActive;
+    const session = previewSession || client.active;
+    const wasActive = respond || running || session?.previewActive;
     running = false;
+    streamToken = null;
+    previewSession = null;
+    stopCamera();
     if (!wasActive) {
       updateLiveButtons();
       return;
     }
     try {
-      await client.previewStop({ respond });
+      await session.previewStop({ respond });
     } catch (e) {
       if (!quiet) log({ msg: `Stop preview: ${e.message}`, level: 'warn' });
     }
@@ -283,6 +303,7 @@ export function bindExtras(ctx) {
 
   // Device asked us to start/stop (badge opened/closed its camera UI).
   client.addEventListener('preview', (e) => {
+    if (e.detail?.sessionId !== client.activeId) return;
     const phase = e.detail?.phase;
     if (phase === 'device-start') {
       log({
@@ -297,22 +318,19 @@ export function bindExtras(ctx) {
       }
     } else if (phase === 'device-end') {
       log({ msg: 'Badge requested preview stop', level: 'info' });
-      running = false;
-      updateLiveButtons();
-      client.previewStop({ respond: true }).catch((err) =>
-        log({ msg: `Preview end response: ${err.message}`, level: 'warn' }),
-      );
-      setLiveMeta('Idle', '');
-      renderStats();
+      stopPreview({ respond: true });
     } else if (phase === 'stopped') {
       running = false;
+      streamToken = null;
+      previewSession = null;
+      stopCamera();
       updateLiveButtons();
     }
   });
 
   client.addEventListener('connection', () => {
     updateLiveButtons();
-    if (!client.connected && running) stopPreview({ respond: false });
+    if (previewSession && previewSession !== client.active) stopPreview({ respond: false });
   });
   client.addEventListener('sessions', () => updateLiveButtons());
 

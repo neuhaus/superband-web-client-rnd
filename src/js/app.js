@@ -43,6 +43,7 @@ function syncConnectionChrome() {
   $$('[data-need-conn]').forEach((b) => {
     b.disabled = !on;
   });
+  $$('[data-badge-only]').forEach((section) => { section.hidden = !on; });
 
   // Show device controls only while a badge is connected; otherwise show a
   // short prompt instead of a wall of disabled buttons.
@@ -58,7 +59,6 @@ function syncConnectionChrome() {
   $('#btnConnectAny').hidden = false;
   $('#btnConnect').textContent = n ? 'Add badge' : 'Connect badge';
   $('#btnConnectAny').textContent = n ? 'Add other' : 'Other device';
-  $('#btnAddBadge').hidden = n === 0;
   $('#btnDisconnect').hidden = n === 0;
   $('#btnDisconnectAll').hidden = n < 2;
   $('#btnPushAll').hidden = n < 2;
@@ -97,6 +97,7 @@ function renderDeviceChips() {
     main.addEventListener('click', () => {
       try {
         client.setActive(s.id);
+        rebuildPreview();
         toast(`Active: ${client.name || s.id}`, 'ok');
         if (client.getSnapshot().protocolMode === 'baji') {
           client.requestMediaList().catch((e) => {
@@ -169,6 +170,12 @@ function dash(v) {
 function renderSnapshot(snap) {
   const s = snap || client.getSnapshot();
   const battery = s.battery == null ? '—' : `${s.battery}%`;
+  const isBaji = s.connected && s.protocolMode === 'baji';
+  const isFitPro = s.connected && s.protocolMode === 'fitpro';
+  $$('[data-baji-only]').forEach((element) => { element.hidden = !isBaji; });
+  $$('[data-fitpro-only]').forEach((element) => { element.hidden = !isFitPro; });
+  $$('[data-known-badge]').forEach((element) => { element.hidden = !(isBaji || isFitPro); });
+  $('#unknownBadge').hidden = !s.connected || isBaji || isFitPro;
 
   const fields = {
     name: dash(s.name),
@@ -180,7 +187,7 @@ function renderSnapshot(snap) {
     mac: dash(s.mac),
     battery,
     protocol: dash(s.protocol),
-    free: fmtBig(s.freeStorage),
+    free: fmtBig(s.freeStorage ?? s.dialFreeBytes),
     cap: fmtBig(s.storageCapacity),
   };
 
@@ -210,6 +217,8 @@ function renderSnapshot(snap) {
       const h = $('#dialH');
       if (w && Number(w.value) !== s.dialWidth) w.value = String(s.dialWidth);
       if (h && Number(h.value) !== s.dialHeight) h.value = String(s.dialHeight);
+      $('#dialW').readOnly = true;
+      $('#dialH').readOnly = true;
     }
   } else if (s.mediaId != null) {
     $('#mediaIdPill').textContent = `Media ID ${s.mediaId}`;
@@ -221,6 +230,10 @@ function renderSnapshot(snap) {
   if (banner) banner.hidden = !(s.connected && s.unrecognized);
 
   syncProtocolUi();
+  if (!isFitPro || !s.dialWidth || !s.dialHeight) {
+    $('#dialW').readOnly = false;
+    $('#dialH').readOnly = false;
+  }
 }
 
 function updatePushChecklist() {
@@ -295,7 +308,7 @@ async function connect(acceptAll) {
     } else if (snap.protocolMode === 'fitpro') {
       log({ msg: 'FitPro badge — media library skipped (use Push for dial31 upload)', level: 'info' });
     }
-    // Re-encode for protocol (FitPro RGB565 vs Baji/alg4 JPEG).
+    // Re-encode for the active badge's image format.
     if ($('#imageInput').files?.length) await rebuildPreview();
   } catch (e) {
     syncConnectionChrome();
@@ -306,6 +319,24 @@ async function connect(acceptAll) {
     toast(e.message, 'err');
     log({ msg: e.message, level: 'err' });
   }
+}
+
+function imageSettings() {
+  return {
+    width: Number($('#dialW').value) || DEFAULT_DIAL.width,
+    height: Number($('#dialH').value) || DEFAULT_DIAL.height,
+    round: $('#roundMask').checked,
+  };
+}
+
+function prepareForBadge(file, snap, settings) {
+  const useJpeg = snap.protocolMode === 'baji' || snap.dialAlgorithm === 4;
+  return prepareFileForBadge(file, {
+    ...settings,
+    width: snap.dialWidth || settings.width,
+    height: snap.dialHeight || settings.height,
+    format: useJpeg ? 'jpeg444' : snap.dialAlgorithm === 3 ? 'br35-etc2' : 'jieli-res',
+  });
 }
 
 async function rebuildPreview() {
@@ -327,21 +358,14 @@ async function rebuildPreview() {
         log({ msg: `Dial info unavailable (${e.message}) — assuming RGB565 dial`, level: 'warn' });
       }
     }
-    // BJ/DG FitPro: RGB565 dial type 0. Baji / algorithm-4 JPEG only when needed.
-    const useJpeg = snap.protocolMode === 'baji' || snap.dialAlgorithm === 4;
-    prepared = await prepareFileForBadge(file, {
-      width: Number($('#dialW').value) || DEFAULT_DIAL.width,
-      height: Number($('#dialH').value) || DEFAULT_DIAL.height,
-      quality: 0.5,
-      round: $('#roundMask').checked,
-      format: useJpeg ? 'jpeg444' : 'rgb565',
-    });
+    prepared = await prepareForBadge(file, snap, imageSettings());
     const img = $('#dialPreview');
     img.src = prepared.previewUrl;
     img.hidden = false;
     $('#dialPlaceholder').hidden = true;
     $('#dial').classList.toggle('round', $('#roundMask').checked);
-    const fmtLabel = prepared.format === 'jpeg444' ? 'JPEG 4:4:4' : 'RGB565';
+    const formatLabels = { jpeg444: 'JPEG 4:4:4', 'br35-etc2': 'BR35 ETC2', 'jieli-res': 'Packed RGB565' };
+    const fmtLabel = formatLabels[prepared.format];
     $('#imageMeta').textContent =
       `${file.name} → ${prepared.width}×${prepared.height} ${fmtLabel} · ${formatBytes(prepared.bytes.length)}`;
     updatePushChecklist();
@@ -370,7 +394,12 @@ async function pushImage() {
   updatePushChecklist();
   try {
     const functionType = Number($('#functionType').value) || FunctionType.BACKGROUND;
-    const result = await client.transferFile(prepared.bytes, {
+    const target = client.getSnapshot();
+    const image = await prepareForBadge($('#imageInput').files[0], target, imageSettings());
+    if (client.getSnapshot().sessionId !== target.sessionId) {
+      throw new Error('The active badge changed during image preparation. Push again.');
+    }
+    const result = await client.transferFile(image.bytes, {
       fileType: FileType.IMAGE,
       functionType,
       allocateId: $('#allocMedia').checked,
@@ -428,7 +457,11 @@ async function pushAll() {
   });
   try {
     const functionType = Number($('#functionType').value) || FunctionType.BACKGROUND;
-    const results = await client.transferFileToAll(prepared.bytes, {
+    const file = $('#imageInput').files[0];
+    const settings = imageSettings();
+    const results = await client.transferFileToAll(async (snap) => {
+      return (await prepareForBadge(file, snap, settings)).bytes;
+    }, {
       fileType: FileType.IMAGE,
       functionType,
       allocateId: $('#allocMedia').checked,
@@ -491,7 +524,7 @@ async function rebuildVideoPreview() {
   try {
     const width = Number($('#videoW').value) || 240;
     const height = Number($('#videoH').value) || 240;
-    const fps = Number($('#videoFps').value) || WATCH_VIDEO.fps;
+    const fps = Math.min(30, Math.max(1, Number($('#videoFps').value) || WATCH_VIDEO.fps));
     const result = await extractFramesForBadge(file, {
       width,
       height,
@@ -788,20 +821,16 @@ async function pushVideo() {
   transferring = true;
   updatePushChecklist();
   try {
+    const target = client.active;
     const userMaxKb = Number($('#videoMaxKb').value) || Math.round(WATCH_VIDEO.maxBytes / 1024);
     let maxBytes = userMaxKb * 1024;
     // If the badge tells us its free dial space, never exceed it (keep a margin).
     const free = await queryVideoFreeSpace();
-    if (free != null && free > 0) {
-      const usable = free - 16 * 1024;
-      if (usable > 0 && usable < maxBytes) {
-        maxBytes = usable;
-        log({
-          msg: `Budget lowered to badge free space — ${formatBytes(maxBytes)}`,
-          level: 'info',
-        });
-      }
+    if (free != null) {
+      const margin = free >= 5120 ? 5120 : 0;
+      maxBytes = Math.min(maxBytes, free - margin - 4);
     }
+    if (maxBytes <= 0) throw new Error('The badge has no free dial space');
     const fit = await fitAvi(videoPrepared.sources, {
       width: videoPrepared.width,
       height: videoPrepared.height,
@@ -817,12 +846,9 @@ async function pushVideo() {
       level: 'info',
     });
     if (avi.length > maxBytes) {
-      log({
-        msg: `AVI still over budget (${formatBytes(avi.length)} > ${formatBytes(maxBytes)}) — badge may refuse it`,
-        level: 'warn',
-      });
+      throw new Error(`Video exceeds the ${formatBytes(maxBytes)} budget. Shorten it or free dial space.`);
     }
-    const result = await client.transferFile(avi, {
+    const result = await target.transferFile(avi, {
       fileType: FileType.VIDEO,
       dialType: 1, // AVI (WatchTheme3 fileType 1)
       onProgress: (pct) => {
@@ -868,7 +894,6 @@ function clearActiveUi() {
 function bind() {
   $('#btnConnect').addEventListener('click', () => connect(false));
   $('#btnConnectAny').addEventListener('click', () => connect(true));
-  $('#btnAddBadge').addEventListener('click', () => connect(false));
   $('#btnDisconnect').addEventListener('click', () =>
     client.disconnect().then(() => toast('Disconnected', 'ok')),
   );
@@ -995,7 +1020,6 @@ function initSupport() {
     setPill($('#blePill'), 'Needs HTTPS (or localhost)', 'err');
     $('#btnConnect').disabled = true;
     $('#btnConnectAny').disabled = true;
-    $('#btnAddBadge').disabled = true;
     log({
       msg: 'Insecure context — Web Bluetooth is blocked. Use GitHub Pages HTTPS or localhost.',
       level: 'err',
@@ -1008,7 +1032,6 @@ function initSupport() {
     setPill($('#blePill'), 'Web Bluetooth unavailable', 'err');
     $('#btnConnect').disabled = true;
     $('#btnConnectAny').disabled = true;
-    $('#btnAddBadge').disabled = true;
   }
 }
 

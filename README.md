@@ -71,10 +71,10 @@ The manager UI has two tabs: **Manager** (day-to-day) and **Advanced** (OTA / pr
 
 | Feature | Description |
 |---------|-------------|
-| Multi-badge connect | Filtered picker (`BJ*` / `DG*` / `_V*` / mfg `0xAA01`) or any device; add / switch active / disconnect one or all |
+| Multi-badge connect | Filtered picker (`BJ*` / `DG*` / `BG*` / `_V*` / mfg `0xAA01`) or any device; add / switch active / disconnect one or all |
 | Device identity | GAP name + GATT DIS (`0x180A`) model / FW / HW / SW / mfg + battery; optional Baji storage |
 | Glance strip | Active badge name, model, firmware, battery, hardware, free storage |
-| Push image | Cover-crop to dial (default 360×360), round mask, JPEG ~q50 → **Baji** file transfer or **FitPro dial31** (auto) |
+| Push image | Cover-crop to the badge's dial dimensions and select BR35 ETC2, BR28 or JPEG from its profile |
 | Push to all | Same image to every connected badge (sequential) |
 | Live viewfinder | Stream your camera to the badge — product `0x27` realtime preview (remote camera); test-pattern mode for camera-free wire checks |
 | Quick actions | Sync time, find, step goal, user profile, realtime step, remote photo page / shutter, find phone, OTA mode, shutdown, factory reset |
@@ -88,7 +88,7 @@ The manager UI has two tabs: **Manager** (day-to-day) and **Advanced** (OTA / pr
 | OTA package | CDN presets **BJ-1** / **DG01**, local `.zip` / `.ufw`, tomato catalog probe (CORS may block — presets still work) |
 | GATT / AE00 probe | List services on the active connection, or picker focused on JieLi OTA |
 | BLE OTA flash | JieLi RCSP over `AE01`/`AE02` (openwearota-compatible); risk confirm required — wrong image can brick |
-| Protocol probes | Legacy `0x1A` handshake, pair frame, opt-in dial-info `0x20` (can drop BJ-1) |
+| Protocol probes | Legacy `0x1A` handshake, pair frame, and dial-info `0x20/2` |
 | USB / risks | Chipkey `$B165` forced-update notes + security findings (F1–F8) |
 
 More UI detail: [docs/web-console.md](docs/web-console.md) · risks: [docs/protocol/security.md](docs/protocol/security.md)
@@ -159,6 +159,7 @@ Details: [tools/README.md](tools/README.md) · [Firmware OTA](docs/protocol/ota-
 | [Dial upload](docs/protocol/dial-upload.md) | FitPro dial31 picture push (BJ-1) |
 | [Media](docs/protocol/media.md) | IDs, list, delete |
 | [Firmware OTA](docs/protocol/ota-firmware.md) | JieLi OTA catalog + zip URLs + send-ota |
+| [BJ-1 Bluetooth recovery](docs/bj1-recovery.md) | Stock OTA for a BJ-1 stuck at the splash screen |
 | [Security research](docs/protocol/security.md) | OTA / UART / CDN risk findings |
 | [Firmware hardware](docs/protocol/firmware-hw.md) | AC707N SoC / peripherals from UFW |
 | [Firmware contract](docs/protocol/firmware-contract.md) | Clean-room on-device contract for open FW |

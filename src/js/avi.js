@@ -16,6 +16,20 @@
 /** @type {{width:number,height:number,fps:number}} */
 export const DEFAULT_AVI = { width: 240, height: 240, fps: 12 };
 
+export function isMjpgAvi(bytes) {
+  if (bytes.length < 12) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0) !== 0x52494646 || view.getUint32(8) !== 0x41564920 ||
+      view.getUint32(4, true) !== bytes.length - 8) return false;
+  for (let offset = 12; offset + 16 <= bytes.length; offset += 2) {
+    if (view.getUint32(offset) === 0x73747268 &&
+        view.getUint32(offset + 4, true) >= 56 &&
+        view.getUint32(offset + 8) === 0x76696473 &&
+        view.getUint32(offset + 12) === 0x4d4a5047) return true;
+  }
+  return false;
+}
+
 function fourcc(s) {
   const out = new Uint8Array(4);
   for (let i = 0; i < 4 && i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;

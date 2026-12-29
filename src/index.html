@@ -47,7 +47,6 @@
           <span class="status-pill" id="blePill">Checking Bluetooth…</span>
           <button class="primary" id="btnConnect">Connect badge</button>
           <button class="ghost" id="btnConnectAny">Other device</button>
-          <button class="ghost" id="btnAddBadge" hidden>Add another</button>
           <button class="danger" id="btnDisconnect" hidden>Disconnect</button>
           <button class="danger" id="btnDisconnectAll" hidden>Disconnect all</button>
         </div>
@@ -97,12 +96,11 @@
             stored faces, live viewfinder and quick actions all appear once a badge is connected.
           </p>
         </div>
-        <div class="grid">
-          <section class="section" data-conn-only>
+        <div class="grid" data-badge-only hidden>
+          <section class="section">
             <h2>Device</h2>
-            <p class="lead">
-              At-a-glance identity from GATT Device Information + battery; storage from Baji when
-              the badge answers.
+            <p class="hint" id="unknownBadge" role="status" hidden>
+              Badge protocol unknown. Use Read dial info in Advanced if this is a FitPro badge.
             </p>
             <div class="warn-banner" id="unknownBanner" hidden>
               <div>
@@ -159,7 +157,7 @@
             </div>
           </section>
 
-          <section class="section" data-conn-only>
+          <section class="section" data-known-badge hidden>
             <h2>Push image</h2>
             <p class="lead">
               Choose an image; it's cropped to the dial size and encoded automatically — JPEG 4:4:4
@@ -193,7 +191,7 @@
                   Height
                   <input id="dialH" type="number" value="360" min="16" max="1024" />
                 </label>
-                <label class="field">
+                <label class="field" data-baji-only hidden>
                   Role
                   <select id="functionType">
                     <option value="1" selected>Background</option>
@@ -205,7 +203,7 @@
               <label class="check"
                 ><input type="checkbox" id="roundMask" checked /> Round screen mask</label
               >
-              <label class="check"
+              <label class="check" data-baji-only hidden
                 ><input type="checkbox" id="allocMedia" checked /> Allocate media ID</label
               >
               <p class="lead" id="imageMeta">No image selected.</p>
@@ -213,19 +211,9 @@
             </div>
           </section>
 
-          <section class="section" style="grid-column: 1 / -1" data-conn-only>
+          <section class="section" style="grid-column: 1 / -1" data-fitpro-only hidden>
             <h2>Push video / GIF</h2>
-            <p class="lead">
-              Loop a short animation on the badge — decoded in the browser to an
-              <span class="mono">MJPG AVI</span> and uploaded over the FitPro dial31 path
-              (<span class="mono">fileType 1</span>). GIF / WebP / APNG use the browser's
-              image decoder; MP4 / MOV / WebM are sampled at the chosen FPS. The AVI is
-              auto-tuned (JPEG quality, then frame rate) to stay within the
-              <b>size budget</b> — these badges often have well under 1&nbsp;MB free, and a
-              file that's too big is refused with an <i>out of storage</i> status. The badge
-              is a 1.5&quot; <span class="mono">240&times;240</span> panel holding roughly
-              <b>50 images</b>, <b>3 videos (each under 5 s)</b> and GIFs.
-            </p>
+            <p class="lead">Choose a short clip or animation. The client fits it to the badge’s free dial space when available.</p>
             <div class="stack">
               <div class="dial-stage">
                 <div class="dial round" id="aviDial">
@@ -265,7 +253,7 @@
                 </label>
                 <label class="field">
                   Max seconds
-                  <input id="videoSeconds" type="number" value="5" min="0.5" max="10" step="0.5" />
+                  <input id="videoSeconds" type="number" value="5" min="0.5" max="5" step="0.5" />
                 </label>
                 <label class="field">
                   Size budget (KB)
@@ -280,7 +268,7 @@
             </div>
           </section>
 
-          <section class="section" style="grid-column: 1 / -1" data-conn-only>
+          <section class="section" style="grid-column: 1 / -1" data-known-badge hidden>
             <h2>Faces / videos on the badge</h2>
             <p class="lead">
               What the badge is storing, read over JieLi <span class="mono">RCSP</span> (service
@@ -352,7 +340,7 @@
             <pre class="log-out mono" id="dialListOut" hidden></pre>
           </section>
 
-          <section class="section" style="grid-column: 1 / -1" data-conn-only>
+          <section class="section" style="grid-column: 1 / -1" data-fitpro-only hidden>
             <h2>Live viewfinder</h2>
             <p class="lead">
               Stream your camera to the badge display &mdash; the <span class="mono">0x27</span>
@@ -387,7 +375,7 @@
                   ><input type="checkbox" id="liveTestPattern" /> Test pattern (no camera)</label
                 >
                 <label class="check"
-                  ><input type="checkbox" id="liveAutoStart" checked /> Auto-start when the badge
+                  ><input type="checkbox" id="liveAutoStart" /> Auto-start when the badge
                   requests it</label
                 >
               </div>
@@ -400,7 +388,7 @@
             </div>
           </section>
 
-          <section class="section" style="grid-column: 1 / -1" data-conn-only>
+          <section class="section" style="grid-column: 1 / -1" data-known-badge hidden>
             <h2>Quick actions</h2>
             <p class="lead">
               Legacy MyWatch settings / device-control frames (modules
@@ -464,7 +452,7 @@
             </div>
           </section>
 
-          <section class="section" id="mediaLibrarySection" style="grid-column: 1 / -1" data-conn-only>
+          <section class="section" id="mediaLibrarySection" style="grid-column: 1 / -1" data-baji-only hidden>
             <h2>Media library</h2>
             <p class="lead">List and delete media IDs (Baji badges only).</p>
             <div class="stack">
@@ -570,18 +558,17 @@
             </div>
           </section>
 
-          <section class="section" data-conn-only>
+          <section class="section" data-badge-only hidden>
             <h2>Protocol probes</h2>
             <p class="lead">
-              FitPro / legacy helpers from the CLI path. Dial-info
-              <span class="mono">0x20</span> often drops BJ-1 — opt-in only.
+              Read the badge's dial dimensions and image format, or run legacy pairing probes.
             </p>
             <div class="stack">
               <div class="row">
                 <button data-need-conn disabled id="btnAdvHandshake">Legacy 0x1A handshake</button>
                 <button data-need-conn disabled id="btnAdvPair">Send pair frame</button>
-                <button data-need-conn disabled id="btnAdvDialInfo" class="danger">
-                  Dial info 0x20
+                <button data-need-conn disabled id="btnAdvDialInfo">
+                  Read dial info
                 </button>
               </div>
               <p class="hint">

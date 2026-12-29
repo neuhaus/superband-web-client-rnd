@@ -123,13 +123,14 @@ async function extractAnimatedImage(file, cfg, onProgress) {
   const data = await file.arrayBuffer();
   const type = file.type && /image\//.test(file.type) ? file.type : detectAnimatedMime(file.name);
   const decoder = new ImageDecoder({ data, type });
+  const sources = [];
   try {
     await decoder.tracks.ready;
     const track = decoder.tracks.selectedTrack;
     const frameCount = track?.frameCount || 1;
     const budget = Math.max(
       1,
-      Math.min(cfg.maxFrames, Math.round(cfg.fps * cfg.maxSeconds), frameCount),
+      Math.min(cfg.maxFrames, Math.floor(cfg.fps * cfg.maxSeconds)),
     );
 
     const canvas = document.createElement('canvas');
@@ -137,19 +138,29 @@ async function extractAnimatedImage(file, cfg, onProgress) {
     canvas.height = cfg.height;
     const ctx = canvas.getContext('2d');
 
-    const sources = [];
     let previewUrl = null;
-    for (let i = 0; i < budget; i++) {
-      const idx =
-        frameCount > 1 ? Math.min(frameCount - 1, Math.round((i / budget) * frameCount)) : 0;
-      const { image } = await decoder.decode({ frameIndex: idx, completeFramesOnly: true });
-      drawCover(ctx, image, image.displayWidth, image.displayHeight, cfg.width, cfg.height, cfg.round);
-      image.close?.();
-      if (!previewUrl) previewUrl = canvas.toDataURL('image/png');
-      sources.push(await makeSource(canvas));
-      onProgress?.((i + 1) / budget);
+    const sampleInterval = 1_000_000 / cfg.fps;
+    let frameEnd = 0;
+    for (let i = 0; i < frameCount && sources.length < budget; i++) {
+      const { image } = await decoder.decode({ frameIndex: i, completeFramesOnly: true });
+      try {
+        frameEnd += image.duration > 0 ? image.duration : sampleInterval;
+        if (sources.length * sampleInterval >= frameEnd) continue;
+        drawCover(ctx, image, image.displayWidth, image.displayHeight, cfg.width, cfg.height, cfg.round);
+        if (!previewUrl) previewUrl = canvas.toDataURL('image/png');
+        const frame = await makeSource(canvas);
+        while (sources.length < budget && sources.length * sampleInterval < frameEnd) {
+          sources.push(frame);
+        }
+        onProgress?.(sources.length / budget);
+      } finally {
+        image.close();
+      }
     }
     return { sources, previewUrl, source: 'animated-image', sourceFrames: frameCount };
+  } catch (error) {
+    for (const source of new Set(sources)) source.close();
+    throw error;
   } finally {
     decoder.close?.();
   }
@@ -206,8 +217,8 @@ export async function extractFramesForBadge(file, opts = {}, onProgress) {
   const cfg = {
     width: opts.width ?? DEFAULT_AVI.width,
     height: opts.height ?? DEFAULT_AVI.height,
-    fps: opts.fps ?? WATCH_VIDEO.fps,
-    maxSeconds: opts.maxSeconds ?? WATCH_VIDEO.maxSeconds,
+    fps: Math.min(30, Math.max(1, opts.fps ?? WATCH_VIDEO.fps)),
+    maxSeconds: Math.min(WATCH_VIDEO.maxSeconds, Math.max(0.5, opts.maxSeconds ?? WATCH_VIDEO.maxSeconds)),
     round: opts.round ?? false,
     maxFrames: opts.maxFrames ?? WATCH_VIDEO.maxFrames,
   };

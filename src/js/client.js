@@ -1,4 +1,7 @@
 import { SuperBandBle } from './ble.js';
+import { isMjpgAvi } from './avi.js';
+import { inspectJieliResource } from './jieli-image.js';
+import { describeJpeg } from './jpeg444.js';
 import {
   Module,
   FileCmd,
@@ -133,7 +136,11 @@ class BadgeSession {
   }
 
   get name() {
-    return this.ble?.device?.name || this.deviceInfo?.name || null;
+    return this.ble?.device?.name || this.deviceInfo?.name || this.legacyName || null;
+  }
+
+  get requiresDialProfile() {
+    return /^(BJ-1$|BG)/i.test(this.name || '');
   }
 
   /** True when Baji media/file modules are available. */
@@ -206,18 +213,27 @@ class BadgeSession {
     this._emit('log', { msg: `[${tag}] ${msg}`, level, ts: Date.now() });
   }
 
-  _waitFor(predicate, { timeoutMs = 15000, label = 'response' } = {}) {
+  _waitFor(predicate, { timeoutMs = 15000, label = 'response', signal } = {}) {
     return new Promise((resolve, reject) => {
       const id = Symbol(label);
-      const timer = setTimeout(() => {
+      const clear = () => {
+        clearTimeout(timer);
         this._waiters.delete(id);
+        signal?.removeEventListener('abort', abort);
+      };
+      const abort = () => {
+        clear();
+        reject(signal.reason);
+      };
+      const timer = setTimeout(() => {
+        clear();
         reject(new Error(`Timeout waiting for ${label}`));
       }, timeoutMs);
+      signal?.addEventListener('abort', abort, { once: true });
       this._waiters.set(id, {
         predicate,
         resolve: (pkt) => {
-          clearTimeout(timer);
-          this._waiters.delete(id);
+          clear();
           resolve(pkt);
         },
       });
@@ -278,7 +294,7 @@ class BadgeSession {
         }
       } else if (pkt.commandId === 12) {
         const legacyName = parseLegacyName(pkt.payload);
-        if (legacyName && !this.name) this.name = legacyName;
+        if (legacyName) this.legacyName = legacyName;
       }
     }
 
@@ -347,12 +363,18 @@ class BadgeSession {
     this._emit('disinfo', { info: this.disInfo });
     this.hub._emitSnapshot();
 
-    // BJ-1 / DG01: Baji DEVICE_INFO times out; DIAL_INFO (0x20) often drops GATT.
-    // Match the Android post-connect path: legacy 0x1A probes, then FitPro dial31 for push.
+    // Read the panel dimensions and codec on BJ-1 and the BG series.
     if (looksLikeFitProBadge(this.name)) {
       this.protocolMode = 'fitpro';
-      this._log('Protocol: FitPro dial31 (GAP name heuristic — skipping Baji / dial-info probes)', 'ok');
+      this._log('Protocol: FitPro dial31', 'ok');
       await this._fitProHandshake();
+      if (this.requiresDialProfile && !this.dialInfo) {
+        try {
+          await this.refreshDialInfo({ timeoutMs: 4000 });
+        } catch (error) {
+          this._log(`Dial profile unavailable: ${error.message}`, 'warn');
+        }
+      }
       this.hub._emitSnapshot();
       return this.getSnapshot();
     }
@@ -438,12 +460,13 @@ class BadgeSession {
   }
 
   async refreshDeviceInfo({ timeoutMs = 10000 } = {}) {
-    await this.write(buildDeviceInfoRequest(), 'DEVICE_INFO_REQUEST');
-    const pkt = await this._waitFor(
-      (p) => p.moduleId === Module.SYSTEM && p.commandId === SysCmd.DEVICE_INFO_RESPONSE,
-      { timeoutMs, label: 'DEVICE_INFO_RESPONSE' },
+    const pkt = await this._request(
+      buildDeviceInfoRequest(), 'DEVICE_INFO',
+      (p) => p.dialect === 'baji' && p.moduleId === Module.SYSTEM && p.commandId === SysCmd.DEVICE_INFO_RESPONSE,
+      timeoutMs,
     );
     const info = parseDeviceInfo(pkt.payload);
+    if (!info) throw new Error('Malformed Baji device information');
     this.deviceInfo = info;
     this._emit('deviceinfo', { info });
     this.hub._emitSnapshot();
@@ -504,84 +527,65 @@ class BadgeSession {
   }
 
   async refreshDialInfo({ timeoutMs = 8000 } = {}) {
-    await this.write(buildDialInfoRequest(), 'DIAL_INFO_REQUEST');
-    const pkt = await this._waitFor((p) => isFitProDialInfoPacket(p), {
-      timeoutMs,
-      label: 'DIAL_INFO_RESPONSE',
-    });
+    if (this.busy) throw new Error('Wait for the badge to finish its current operation');
+    const pkt = await this._request(buildDialInfoRequest(), 'DIAL_INFO', isFitProDialInfoPacket, timeoutMs);
     const info = parseDialInfo(pkt.payload);
     if (!info) throw new Error('Could not parse dial info');
     this.dialInfo = info;
+    if (this.protocolMode === 'unknown') this.protocolMode = 'fitpro';
     this._log(`Dial info: ${describeFitProDial(info)}`, 'ok');
     this._emit('dialinfo', { info });
     this.hub._emitSnapshot();
     return info;
   }
 
-  /**
-   * Wait for dial status code — mirrors WatchTheme3Tools (`gh3`):
-   * listen for notify; after ~5s / when remaining ≤ 10s, poll `0x20`/cmd `1`
-   * (status poll, not dial-info — Android does this on countdown ticks).
-   */
-  async _waitDialStatus(
-    expectedCode,
-    {
-      timeoutMs = FitPro.ACK_TIMEOUT_MS,
-      label = 'DIAL_STATUS',
-      poll = true,
-      sizeBytes = null,
-    } = {},
-  ) {
-    const deadline = Date.now() + timeoutMs;
-    let nextPollAt = Date.now() + FitPro.ACK_TICK_MS;
-    while (Date.now() < deadline) {
-      if (!this.connected) throw new Error('Disconnected while waiting for dial status');
-      const remain = deadline - Date.now();
-      const slice = Math.min(FitPro.ACK_TICK_MS, Math.max(50, remain));
-      const pending = this._waitFor(
-        (p) => isFitProDialStatusPacket(p) && parseDialStatusCode(p.payload) != null,
-        { timeoutMs: slice, label },
-      );
-      // Android: countdown tick when remaining ≤ 10s → qm2.h() status poll.
-      const shouldPoll =
-        poll && Date.now() >= nextPollAt && remain <= FitPro.ACK_POLL_REMAINING_MS;
-      if (shouldPoll) {
-        nextPollAt = Date.now() + FitPro.ACK_TICK_MS;
-        this.write(buildDialStatusRequest(), 'DIAL_STATUS_POLL', {
-          paceMs: FitPro.COMMAND_POOL_MS,
-          quiet: true,
-        }).catch(() => {});
-      }
-      try {
-        const pkt = await pending;
-        const code = parseDialStatusCode(pkt.payload);
-        if (code === expectedCode) return pkt;
-        const info = decodeDialStatus(code);
-        if (info.kind === 'error') {
-          throw new Error(formatDialUpgradeError(info.code));
-        }
-        if (info.kind === 'memory') {
-          this.dialFreeBytes = info.freeBytes;
-          this.hub._emitSnapshot();
-          const reported = info.freeBytes != null ? info.freeBytes : '?';
-          const need = sizeBytes != null ? `, file is ${Math.round(sizeBytes / 1024)} KB` : '';
-          const err = new Error(
-            `Badge refused the dial for space — status 1010, value ${reported}${need}. ` +
-              `It is nearly full: delete a face/video, or use "Query free space" and shrink the video.`,
-          );
-          err.dialError = true;
-          err.dialMemoryFree = info.freeBytes;
-          throw err;
-        }
-        // ACK for a different seq, or an unrecognised code — keep waiting.
-      } catch (e) {
-        if (e.dialError) throw e;
-        if (String(e.message || '').startsWith('Dial upgrade error')) throw e;
-        if (String(e.message || '').includes('Disconnected')) throw e;
-        // slice timeout — loop until deadline
-      }
+  async _request(frame, label, predicate, timeoutMs) {
+    const controller = new AbortController();
+    try {
+      const [pkt] = await Promise.all([
+        this._waitFor(predicate, { timeoutMs, label: `${label} response`, signal: controller.signal }),
+        this.write(frame, label),
+      ]);
+      return pkt;
+    } finally {
+      controller.abort();
     }
-    throw new Error(`Timeout waiting for ${label} (code ${expectedCode})`);
+  }
+
+  // Register before writing: a notification can arrive during the GATT write or its pacing delay.
+  async _writeDialAndWait(frame, label, expectedCode, writeOpts) {
+    const controller = new AbortController();
+    const ack = this._waitFor((pkt) => {
+      if (!isFitProDialStatusPacket(pkt)) return false;
+      const code = parseDialStatusCode(pkt.payload);
+      const { kind } = decodeDialStatus(code);
+      return code === expectedCode || kind === 'error' || kind === 'memory' || code === FitPro.STATUS_OK;
+    }, {
+      timeoutMs: FitPro.ACK_TIMEOUT_MS,
+      label: `${label} status ${expectedCode}`,
+      signal: controller.signal,
+    });
+    const poll = setInterval(() => {
+      if (!this.connected) {
+        controller.abort(new Error('Disconnected while waiting for dial status'));
+        return;
+      }
+      this.write(buildDialStatusRequest(), 'DIAL_STATUS_POLL', writeOpts).catch(() => {});
+    }, FitPro.ACK_TICK_MS);
+
+    try {
+      const [pkt] = await Promise.all([ack, this.write(frame, label, writeOpts)]);
+      const code = parseDialStatusCode(pkt.payload);
+      if (code === expectedCode) return;
+      const status = decodeDialStatus(code);
+      if (status.kind === 'memory') {
+        throw new Error(`Badge refused the dial for lack of space (status 1010, value ${status.freeBytes}). Query free space for the available bytes.`);
+      }
+      throw new Error(formatDialUpgradeError(code));
+    } finally {
+      clearInterval(poll);
+      controller.abort();
+    }
   }
 
   async queryTransferStatus() {
@@ -594,14 +598,13 @@ class BadgeSession {
    */
   async dialRemainSpace({ timeoutMs = 4000 } = {}) {
     if (!this.connected) throw new Error('Not connected');
-    const pending = this._waitFor(
-      (p) =>
-        (p.moduleId === FitPro.DIAL_INFO_MODULE || p.moduleKey === FitPro.DIAL_INFO_MODULE) &&
-        (p.commandId === 4 || p.command === 4),
-      { timeoutMs, label: 'DIAL_REMAIN_SPACE' },
+    if (this.protocolMode !== 'fitpro') throw new Error('Dial free space is available on FitPro badges');
+    if (this.busy) throw new Error('Wait for the badge to finish its current operation');
+    const pkt = await this._request(
+      buildDialRemainSpaceRequest(), 'DIAL_REMAIN_SPACE',
+      (p) => p.dialect === 'fitpro' && p.moduleId === FitPro.DIAL_INFO_MODULE && p.commandId === 4,
+      timeoutMs,
     );
-    await this.write(buildDialRemainSpaceRequest(), 'DIAL_REMAIN_SPACE');
-    const pkt = await pending;
     const raw = toHex(pkt.payload || new Uint8Array());
     const bytes = parseDialRemainSpace(pkt.payload);
     this.dialFreeBytes = bytes;
@@ -776,6 +779,7 @@ class BadgeSession {
       dialType = null,
     } = {},
   ) {
+    if (this.protocolMode === 'unknown') throw new Error('Identify the badge protocol before uploading');
     if (this.previewActive) throw new Error('Live preview is running — stop it before pushing');
     if (this.protocolMode !== 'baji') {
       return this.transferDialFile(fileBytes, { onProgress, dialType });
@@ -903,35 +907,38 @@ class BadgeSession {
     this.ble?.setQuiet?.(true);
 
     try {
-      // Do not send DIAL_INFO (0x20/2) — drops BJ-1. Default RGB565 + dialType 0.
       const info = this.dialInfo;
-      const resolvedType = dialType ?? info?.dialType ?? (info?.algorithm === 4 ? 2 : 0);
-      const isVideo = resolvedType === 1;
-      const expectJpeg = resolvedType === 2;
-      const looksJpeg =
-        fileBytes.length >= 3 && fileBytes[0] === 0xff && fileBytes[1] === 0xd8;
-      // Video dials carry an MJPG AVI, not an image — skip the image format guards.
-      if (!isVideo) {
-        if (expectJpeg && !looksJpeg) {
-          throw new Error('Dial algorithm 4 expects JPEG 4:4:4 bytes; re-prepare image');
+      const isVideo = dialType === 1;
+      if (this.requiresDialProfile && !info) {
+        throw new Error('Dial profile unavailable. Read dial info in Advanced before pushing.');
+      }
+      const expectJpeg = info?.algorithm === 4;
+      const resolvedType = isVideo ? 1 : expectJpeg ? 2 : 0;
+      const format = isVideo ? 'MJPG AVI' : expectJpeg ? 'JPEG 4:4:4'
+        : info?.algorithm === 3 ? 'BR35 ETC2' : 'packed JieLi RGB565';
+      if (isVideo) {
+        if (!isMjpgAvi(fileBytes)) throw new Error('Prepare a valid MJPG AVI for this badge');
+      } else {
+        const image = expectJpeg ? describeJpeg(fileBytes) : inspectJieliResource(fileBytes, info?.algorithm);
+        if (expectJpeg ? !image.ok : !image) {
+          throw new Error(`Prepare a valid ${format} image for this badge`);
         }
-        if (!expectJpeg && looksJpeg) {
-          throw new Error(
-            'FitPro badge expects RGB565 (dial type 0), not JPEG — re-select the image after connect',
-          );
+        if (info && (image.width !== info.width || image.height !== info.height)) {
+          throw new Error(`This badge requires a ${info.width}×${info.height} image`);
         }
       }
+
       const fileBlob = buildDialFileBlob(fileBytes);
       const attMax = this.ble?.maxWriteLength || 512;
       const chunkSize = dialChunkSize(info, attMax);
       const checksum = fitproByteSum(fileBlob);
       const totalChunks = Math.max(1, Math.ceil(fileBlob.length / chunkSize));
-      const kind = isVideo ? 'AVI' : expectJpeg ? 'JPEG' : 'RGB565';
+      if (totalChunks > 0xffff) throw new Error('The file exceeds the dial transfer packet limit');
 
       this._log(
         `Dial31 size=${fileBlob.length} ${isVideo ? 'avi' : 'img'}=${fileBytes.length} ` +
           `chunk=${chunkSize} (atomic GATT, attMax=${attMax}) chunks=${totalChunks} ` +
-          `type=${resolvedType} ${kind} pace=${FitPro.COMMAND_POOL_MS}ms`,
+          `type=${resolvedType} ${format} pace=${FitPro.COMMAND_POOL_MS}ms`,
         'info',
       );
       this._emit('transfer', {
@@ -954,14 +961,9 @@ class BadgeSession {
       this._dialTrace = true;
       this._dialTraceCount = 0;
       try {
-        await this.write(buildDialStart(startPayload), 'DIAL_START', writeOpts);
-        // gh3: wait status 1000 before first DATA (strict — no soft-continue).
-        await this._waitDialStatus(FitPro.STATUS_CHUNK_BASE, {
-          timeoutMs: FitPro.ACK_TIMEOUT_MS,
-          label: 'DIAL_START_ACK(1000)',
-          poll: true,
-          sizeBytes: fileBlob.length,
-        });
+        await this._writeDialAndWait(
+          buildDialStart(startPayload), 'DIAL_START', FitPro.STATUS_CHUNK_BASE, writeOpts,
+        );
       } finally {
         this._dialTrace = false;
       }
@@ -975,23 +977,15 @@ class BadgeSession {
           ? fileBlob.subarray(start, end)
           : fileBlob.slice(start, end);
         const seq = i + 1;
-        await this.write(buildDialDataChunk(seq, slice), `DIAL_DATA[${seq}]`, writeOpts);
-        await this._waitDialStatus(FitPro.STATUS_CHUNK_BASE + seq, {
-          timeoutMs: FitPro.ACK_TIMEOUT_MS,
-          label: `DIAL_CHUNK_ACK(${FitPro.STATUS_CHUNK_BASE + seq})`,
-          poll: true,
-        });
+        await this._writeDialAndWait(
+          buildDialDataChunk(seq, slice), `DIAL_DATA[${seq}]`, FitPro.STATUS_CHUNK_BASE + seq, writeOpts,
+        );
         const pct = 5 + Math.round(((i + 1) / totalChunks) * 90);
         onProgress?.(pct, i + 1, totalChunks);
         this._emit('transfer', { phase: 'chunk', index: i, total: totalChunks, percent: pct });
       }
 
-      await this.write(buildDialFinish(fileBlob), 'DIAL_FINISH', writeOpts);
-      await this._waitDialStatus(FitPro.STATUS_OK, {
-        timeoutMs: FitPro.ACK_TIMEOUT_MS,
-        label: 'DIAL_FINISH_OK(2)',
-        poll: true,
-      });
+      await this._writeDialAndWait(buildDialFinish(fileBlob), 'DIAL_FINISH', FitPro.STATUS_OK, writeOpts);
       onProgress?.(100, totalChunks, totalChunks);
       this._emit('transfer', {
         phase: 'complete',
@@ -1027,16 +1021,13 @@ class BadgeSession {
    */
   async previewStart({ timeoutMs = 5000 } = {}) {
     if (!this.connected) throw new Error('Not connected');
-    if (this.previewActive) throw new Error('Preview already running');
+    if (this.protocolMode !== 'fitpro') throw new Error('Live preview requires a FitPro badge');
+    if (this.previewActive || this._previewStartPending) throw new Error('Preview already running');
     if (this._transferring) throw new Error('A file transfer is in progress');
     this._previewEnded = false;
     this._previewStartPending = true;
     try {
-      await this.write(buildPreviewStart(), 'PREVIEW_START');
-      const pkt = await this._waitFor((p) => isPreviewStartResponse(p), {
-        timeoutMs,
-        label: 'PREVIEW_START_RESPONSE',
-      });
+      const pkt = await this._request(buildPreviewStart(), 'PREVIEW_START', isPreviewStartResponse, timeoutMs);
       const r = parsePreviewStartResponse(pkt.payload);
       if (!r) throw new Error('Malformed preview start response');
       if (!r.ok) throw new Error(`Device rejected preview (status ${r.status})`);
@@ -1443,10 +1434,10 @@ export class SuperBandClient extends EventTarget {
 
   /**
    * Push the same image to every connected badge in parallel (one GATT write stream each).
-   * @param {Uint8Array} fileBytes
+   * @param {Uint8Array | ((snapshot: object) => Promise<Uint8Array>)} image
    * @param {{ onProgress?: (pct: number, detail?: object) => void } & object} opts
    */
-  async transferFileToAll(fileBytes, opts = {}) {
+  async transferFileToAll(image, opts = {}) {
     const { onProgress = null, ...rest } = opts;
     const targets = [...this._sessions.values()].filter((s) => s.connected);
     if (!targets.length) return [];
@@ -1467,15 +1458,16 @@ export class SuperBandClient extends EventTarget {
 
     this._emitSessions();
     const settled = await Promise.allSettled(
-      targets.map((session) =>
-        session.transferFile(fileBytes, {
+      targets.map(async (session) => {
+        const bytes = typeof image === 'function' ? await image(session.getSnapshot()) : image;
+        return session.transferFile(bytes, {
           ...rest,
           onProgress: (pct) => {
             pctById.set(session.id, Number(pct) || 0);
             emitAgg();
           },
-        }),
-      ),
+        });
+      }),
     );
 
     const results = settled.map((outcome, i) => {

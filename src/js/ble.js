@@ -76,6 +76,7 @@ export class SuperBandBle {
             { manufacturerData: [{ companyIdentifier: 0xaa01 }] },
             { namePrefix: '_V' },
             { namePrefix: 'BJ' },
+            { namePrefix: 'BG' },
             { namePrefix: 'DG' },
             { namePrefix: 'SuperBand' },
           ],
@@ -212,7 +213,7 @@ export class SuperBandBle {
     const showHex = opts.hex ?? !quiet;
     const atomic = opts.atomic ?? true;
 
-    this.writeQueue = this.writeQueue.then(async () => {
+    this.writeQueue = this.writeQueue.catch(() => {}).then(async () => {
       const props = this.writeChar.properties;
       const withoutResponse = !!props.writeWithoutResponse;
 

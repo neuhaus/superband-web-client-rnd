@@ -12,9 +12,9 @@ Sending Baji `MEDIA_*` or `FILE_TRANSFER` frames to these devices often times ou
 | Legacy pair `CD … 12 01 0A …` | `0xDC` ack | often `0xDC` too |
 | Legacy `0x1A` D(10)/D(12)/D(28) | best-effort handshake | same |
 | Baji `DEVICE_INFO_REQUEST` | **skip** on BJ/DG (timeout only) | `DEVICE_INFO_RESPONSE` |
-| FitPro dial info `CD … 20 01 02` | **do not auto-send** — drops BJ-1 GATT | may answer |
+| FitPro dial info `CD … 20 01 02` | Read on BJ-1 and BG-series badges | Skip |
 
-The manager uses the GAP name heuristic for SuperBand badges, sends legacy `0x1A` probes, and never auto-sends Baji media or dial-info on those devices.
+The manager skips Baji traffic on FitPro badges. BJ-1 and BG-series picture uploads require a dial-info response, which can span notifications.
 
 ## Framing
 
@@ -38,9 +38,10 @@ Response payload (parsed like SDK `bluetooth/c.java` `C()`): screen type, grade,
 | Algorithm | App encode | Dial type byte |
 |-----------|------------|----------------|
 | `4` | JPEG (TurboJPEG q≈50, **4:4:4**) | `2` |
-| `0` / `3` / other | JieLi `BmpConvert` → RGB565 (packed or raw) | `0` |
+| `3` | JieLi `BmpConvert` mode 6, BR35 `RU50` (ETC2 RGBA8 or RGB565+alpha RLE) | `0` |
+| `0` / other | JieLi `BmpConvert` mode 1, BR28 `RU30` (RGB565 RLE) | `0` |
 
-BJ-1 / DG01 (AC707N) dial-info is **not** auto-probed (GATT drop). The manager therefore defaults to **RGB565 + dial type `0`**, matching the working `dg01-ble upload-dial` path and non-JPEG FitPro devices. JPEG type `2` is used only when dial-info reports algorithm `4`.
+The physical BJ-1 with firmware **V32286** reported **360×360**, algorithm **3**, screen grade **0**, and logical short-packet size **25,000**. The response arrived as two 20-byte notifications. The manager uses the reported dimensions and selects the converter by algorithm.
 
 ### Upgrade status (`0x20` / cmd `1`)
 
@@ -92,14 +93,14 @@ Once authenticated on `BG02`: external-flash `op 12` returns free space in **KiB
 
 ## Payload formats
 
-### RGB565 (default for BJ-1 / DG01)
+### Packed JieLi resources (dial type 0)
 
-1. Cover-crop to dial width×height (round mask optional).
-2. Pack pixels as **little-endian RGB565** (`R5 G6 B5`), row-major → `width × height × 2` bytes (360×360 → **259200**).
-3. File blob: `u32BE(imageLen) ‖ rgb565Bytes`.
-4. Start with **dialType `0`**.
+The old client sent `width × height × 2` bytes of little-endian RGB565. Android's non-JPEG path sends a packed resource with a `0x450`-byte header and separate descriptor and payload CRC-16/XMODEM values.
 
-Transfer can return status `2` for a wrong encode (e.g. JPEG as type `2` on a type-`0` device) while the screen stays **black**. Prefer RGB565 unless algorithm `4` is known.
+- **BR35** (`RU50`, descriptor type `0x00900001`) uses 16-byte ETC2 RGBA8 blocks in row-major block order. The browser composites an opaque image and uses ETC1-compatible color blocks with constant EAC alpha. A 360×360 image has 129,600 payload bytes and 130,704 resource bytes. Android mode 6 may emit a different RLE subtype for unusually compressible images.
+- **BR28** (`RU30`, descriptor type `0x24010000`) contains a row directory and per-row RLE over big-endian RGB565 pixel words. Browser output matches SuperBand's ARMv7 mode‑1 converter byte for byte on three retained test vectors.
+
+Both resources are wrapped as `u32BE(resourceLen) ‖ resource`. An upgrade status reports transfer acceptance. Display and reboot behavior need hardware verification.
 
 > **Pick the format from the device, not a guess.** Send `0x20`/`2` (dial info) first — the reply carries `width`, `height`, `config` and `algorithm`. **`algorithm == 4` → the dial must be JPEG** (dialType `2`); otherwise RGB565 (dialType `0`). Using RGB565 on an algorithm-4 badge (e.g. `BG02`) uploads cleanly and ACKs, but renders **black**. `BG02` reports `240×240, config 7, algorithm 4, shortPkgLength 5000` (`mchModel K66`, `mainModel LJ733`). The manager reads dial info once when preparing an image and encodes accordingly.
 
@@ -142,10 +143,10 @@ Badge capacity (AliExpress listing for the LJ733 / `BG02`): 1.5″ **240×240** 
 
 Matches SuperBand `PicturePush` → `WatchThemeTransferManager` → `gh3` for a single custom background:
 
-1. Build file blob: `u32BE(imageLen) ‖ imageBytes` (RGB565 or JPEG)
+1. Build file blob: `u32BE(partLen) ‖ partBytes` (packed resource, JPEG or AVI)
 2. **Start** `0x1F` / cmd `2` with payload:
    - `u32BE dialId` — app uses **`5538`** for processed picture push (and for video)
-   - `u8 dialType` — `0` RGB565 / `1` AVI video / `2` JPEG
+   - `u8 dialType` — `0` packed resource / `1` AVI video / `2` JPEG
    - `u8 flags` — `0x08` = custom-background only (bit pack from SDK `ks1.a`)
    - `RGB` 3 bytes (usually `00 00 00`)
    - `u32BE fileSize` — blob length
@@ -157,7 +158,13 @@ Matches SuperBand `PicturePush` → `WatchThemeTransferManager` → `gh3` for a 
 6. **Finish** `0x1F` / cmd `3`: `u32BE byteSum(entire blob)`
 7. Wait status **`2`**
 
-RGB565 ~259 KB ≈ **520** chunks at 498 B (faster than the old 180 B path, image-correct unlike fragmented 5 KB frames).
+The 360×360 BR35 ETC2 resource takes **263** data frames at 498 bytes per chunk.
+
+### BJ-1 evidence
+
+- The vendor V32286 archive has SHA‑256 `ec0785f8264bab9ff578e87ac8a16bd47c8c514bdaa756bad64c6f139c5320c2` (REA archive evidence `ev_1bc8e56cd765e59e8f81c8cf9a41ccce577a49d15f5c827d52df7339b5ac3b3b`). The extracted AC707N `app.bin` has SHA‑256 `ce69a7a6d595a4e2c188c9f776e301f2a6ce065f4de1a802b8b3ffe2f98b250e`. The firmware string map alone does not identify the codec selected by a running badge.
+- SuperBand 2.1.25 selects converter mode 6 when algorithm is 3 (REA `ev_a919c16e1c9517b9e003e617bd2101852322667bc19af90de6f23cc6cba3808d`). In the ARMv7 `libjl_bmp_convert.so` split, JNI `bmpConvert` dispatches to `br35_png_to_res_path` with format 2. Offline emulation of `br35_png_to_res` reproduced both the RLE and ETC2 variants. An independent ETC2 decoder decoded the native and browser blocks.
+- Live read-only GATT on V32286 confirmed the profile, ATT MTU 517, and 1,384,448 bytes of available dial storage. The first transfer attempt returned status 4 (charging) at START, before any DATA.
 
 ## Web client
 
